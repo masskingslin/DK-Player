@@ -5,6 +5,8 @@
     <!-- Network -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <!-- Keeps the CPU/Wi-Fi awake while a stream plays with the screen off (ExoPlayer wake mode). -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
 
     <!-- Storage & Local Media -->
     <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />
