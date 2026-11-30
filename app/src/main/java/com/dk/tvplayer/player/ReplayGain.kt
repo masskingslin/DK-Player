@@ -50,13 +50,23 @@ class ReplayGain(private val player: ExoPlayer) {
         apply()
     }
 
-    /** Re-evaluates with the current settings (call when a setting changes). */
+    /** Re-evaluates with the current settings (call when a setting changes). Also adds the
+     *  "Volume boost" (up to 200 %) from [SoundEffectsStore], which shares the same
+     *  LoudnessEnhancer, so both are summed into one gain. */
     fun apply() {
-        if (!PlaybackPrefs.replayGainEnabled.value) {
-            player.volume = 1f
+        var gainDb = if (PlaybackPrefs.replayGainEnabled.value) computeReplayGainDb() else 0f
+        gainDb += SoundEffectsStore.state.value.boostGainDb
+
+        if (gainDb <= 0f) {
+            player.volume = 10f.pow(gainDb / 20f).coerceIn(0f, 1f)
             enhancer?.enabled = false
-            return
+        } else {
+            player.volume = 1f
+            boost(gainDb)
         }
+    }
+
+    private fun computeReplayGainDb(): Float {
         val useAlbum = PlaybackPrefs.replayGainMode.value == ReplayGainMode.ALBUM
         val tagGain = if (useAlbum) albumGain ?: trackGain else trackGain ?: albumGain
         val peak = if (useAlbum) albumPeak ?: trackPeak else trackPeak ?: albumPeak
@@ -69,14 +79,7 @@ class ReplayGain(private val player: ExoPlayer) {
         if (PlaybackPrefs.peakProtection.value && peak != null && peak > 0f && gainDb > 0f) {
             gainDb = minOf(gainDb, -20f * log10(peak))
         }
-
-        if (gainDb <= 0f) {
-            player.volume = 10f.pow(gainDb / 20f).coerceIn(0f, 1f)
-            enhancer?.enabled = false
-        } else {
-            player.volume = 1f
-            boost(gainDb)
-        }
+        return gainDb
     }
 
     fun release() {
@@ -95,7 +98,7 @@ class ReplayGain(private val player: ExoPlayer) {
         }
         enhancer?.let {
             runCatching {
-                it.setTargetGain((gainDb * 100).toInt().coerceAtMost(1500))
+                it.setTargetGain((gainDb * 100).toInt().coerceAtMost(2000))
                 it.enabled = true
             }
         }

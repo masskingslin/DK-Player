@@ -4,7 +4,10 @@ package com.dk.tvplayer.player
 
 import android.content.Context
 import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.Network
 import android.net.Uri
+import android.os.SystemClock
 import android.os.Bundle
 import androidx.media3.cast.CastPlayer
 import androidx.media3.cast.SessionAvailabilityListener
@@ -17,6 +20,7 @@ import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionOverride
+import androidx.media3.common.audio.AudioProcessor
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.datasource.cache.CacheDataSource
 import androidx.media3.exoplayer.DefaultRenderersFactory
@@ -115,7 +119,16 @@ class TvExoPlayerManager(
     networkCachingMs: Int = 0
 ) {
     companion object {
-        private const val MAX_RETRY_ATTEMPTS = 3
+        private const val MAX_RETRY_ATTEMPTS = 5
+        private const val MAX_RETRY_BACKOFF_MS = 8_000L
+        // A network stream paused for longer than this is treated as stale on resume: the
+        // server has usually dropped the connection (or, for live HLS, the playlist window
+        // has moved on), so it is reloaded instead of just un-pausing a dead pipeline.
+        private const val STALE_PAUSE_MS = 45_000L
+        // After a resume, if playback hasn't recovered within this time it is reloaded once.
+        private const val RESUME_WATCHDOG_MS = 12_000L
+        private const val STALL_WATCHDOG_MS = 25_000L
+        private const val MAX_STALL_RELOADS = 3
 
         // ---- Android Auto ----
         // The package Android Auto's phone-side app connects to media sessions with.
@@ -136,6 +149,9 @@ class TvExoPlayerManager(
 
     private val trackSelector = DefaultTrackSelector(context)
 
+    // Balance / mono / swap — lives in the audio sink, see SoundEffects.kt.
+    private val stereoProcessor = StereoAudioProcessor()
+
     private val renderersFactory = object : DefaultRenderersFactory(context) {
         // "Digital audio output (passthrough)": off keeps everything as decoded PCM; on lets
         // surround formats (AC-3/E-AC-3/DTS) go out untouched to an HDMI / Bluetooth receiver
@@ -152,6 +168,7 @@ class TvExoPlayerManager(
             }
             return DefaultAudioSink.Builder(context)
                 .setAudioCapabilities(capabilities)
+                .setAudioProcessors(arrayOf<AudioProcessor>(stereoProcessor))
                 .setEnableFloatOutput(enableFloatOutput)
                 .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
                 .build()
@@ -190,6 +207,9 @@ class TvExoPlayerManager(
             /* handleAudioFocus = */ true
         )
         .setHandleAudioBecomingNoisy(com.dk.tvplayer.util.PlaybackPrefs.detectHeadset.value)
+        // Keep CPU (and Wi-Fi for network streams) awake while playing with the screen off,
+        // so a long background session doesn't die when the device dozes.
+        .setWakeMode(C.WAKE_MODE_NETWORK)
         .apply {
             // "Network caching value" (Advanced settings): how much media to buffer before
             // starting / resuming after a stall. Applied at player-creation time, so a change
@@ -231,6 +251,11 @@ class TvExoPlayerManager(
     val exoPlayer: ExoPlayer get() = localPlayer
 
     private var stallJob: kotlinx.coroutines.Job? = null
+    private var resumeWatchdogJob: kotlinx.coroutines.Job? = null
+    private var stallReloads = 0
+    // Wall-clock (elapsedRealtime) moment playback was last paused; 0 = not paused / consumed.
+    private var pausedAtElapsed = 0L
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
     private var castPlayer: CastPlayer? = null
     private var castAudioOnlyEnabled = false
@@ -280,6 +305,7 @@ class TvExoPlayerManager(
     val audioOnlyModeEnabledFlow: StateFlow<Boolean> = _audioOnlyModeEnabled.asStateFlow()
 
     private var equalizer: android.media.audiofx.Equalizer? = null
+    private var equalizerSessionId = 0
     private val _equalizerState = MutableStateFlow(EqualizerState())
     val equalizerStateFlow: StateFlow<EqualizerState> = _equalizerState.asStateFlow()
 
@@ -446,11 +472,46 @@ class TvExoPlayerManager(
     private val scope = CoroutineScope(Dispatchers.Main)
 
     private val replayGain = ReplayGain(localPlayer)
+    private val soundFx = SoundEffectsController(localPlayer, stereoProcessor)
     private var pausedByNoisy = false
 
     init {
         attachListener(localPlayer)
         registerHeadsetCallback()
+        registerNetworkCallback()
+        // Make the saved sound settings (volume boost, bass, surround, balance, equalizer)
+        // take effect from the first second of playback, not only after a dialog was opened.
+        applySoundEffects()
+        if (EqualizerStore.state.value.enabled) applyEqualizerSettings()
+    }
+
+    /** Re-applies volume boost, bass boost, surround and balance/mono/swap from
+     *  [SoundEffectsStore]. Call after any of them changes. */
+    fun applySoundEffects() {
+        soundFx.apply()
+        replayGain.apply()
+    }
+
+    /** When the connection comes back after playback failed for lack of it, retry by itself. */
+    private fun registerNetworkCallback() {
+        runCatching {
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            val callback = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    scope.launch {
+                        if (_activePlayer.value === localPlayer &&
+                            _playbackError.value != null &&
+                            lastPlayedUrl?.startsWith("http", ignoreCase = true) == true
+                        ) {
+                            retryAttempt = 0
+                            retryPlayback()
+                        }
+                    }
+                }
+            }
+            cm.registerDefaultNetworkCallback(callback)
+            networkCallback = callback
+        }
     }
 
     /** Re-reads the replay gain settings (call after one changes). */
@@ -519,10 +580,16 @@ class TvExoPlayerManager(
                         lastPlayedUrl?.startsWith("http") == true
                     ) {
                         stallJob = scope.launch {
-                            kotlinx.coroutines.delay(25_000)
-                            if (localPlayer.playbackState == Player.STATE_BUFFERING) {
-                                if (localPlayer.isCurrentMediaItemLive) localPlayer.seekToDefaultPosition()
-                                localPlayer.prepare()
+                            kotlinx.coroutines.delay(STALL_WATCHDOG_MS)
+                            // prepare() is a no-op unless the player is IDLE, so a stream stuck in
+                            // BUFFERING has to be reloaded (resuming at the same spot, or at the
+                            // live edge for live streams).
+                            if (localPlayer.playbackState == Player.STATE_BUFFERING &&
+                                localPlayer.playWhenReady &&
+                                stallReloads < MAX_STALL_RELOADS
+                            ) {
+                                stallReloads++
+                                reloadCurrent()
                             }
                         }
                     }
@@ -535,6 +602,7 @@ class TvExoPlayerManager(
                     if (playbackState == Player.STATE_READY) {
                         _durationFlow.value = player.duration.coerceAtLeast(0L)
                         retryAttempt = 0
+                        stallReloads = 0
                         _playbackError.value = null
                         updateVideoFrameRate()
                     }
@@ -562,6 +630,19 @@ class TvExoPlayerManager(
                 if (player !== localPlayer) return
                 pausedByNoisy = !playWhenReady &&
                     reason == Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_BECOMING_NOISY
+                if (playWhenReady) {
+                    // Resume from *any* source (on-screen button, notification, headset
+                    // button, Android Auto, remote): make sure the pipeline is still alive.
+                    scope.launch { prepareForResume() }
+                } else {
+                    pausedAtElapsed = SystemClock.elapsedRealtime()
+                }
+            }
+
+            override fun onAudioSessionIdChanged(audioSessionId: Int) {
+                if (player !== localPlayer) return
+                applySoundEffects()
+                if (EqualizerStore.state.value.enabled) applyEqualizerSettings()
             }
 
             override fun onMetadata(metadata: androidx.media3.common.Metadata) {
@@ -612,7 +693,12 @@ class TvExoPlayerManager(
         // A-B loop points are positions within one specific item — a different item
         // would seek to meaningless spots. Same-URL replays (error retries, cast
         // handoff) keep the loop.
-        if (url != lastPlayedUrl) _abRepeatState.value = AbRepeatState()
+        if (url != lastPlayedUrl) {
+            _abRepeatState.value = AbRepeatState()
+            stallReloads = 0
+        }
+        pausedAtElapsed = 0L
+        resumeWatchdogJob?.cancel()
         lastPlayedUrl = url
         lastPlayedTitle = title ?: lastPlayedTitle
         lastPlayedSubtitle = subtitle
@@ -720,7 +806,90 @@ class TvExoPlayerManager(
 
     fun togglePlayPause() {
         val player = _activePlayer.value
-        if (player.isPlaying) player.pause() else player.play()
+        if (player.isPlaying) player.pause() else resumePlayback()
+    }
+
+    /**
+     * Resume that actually works after a long pause. A bare Player.play() does nothing when the
+     * player is IDLE (after an error, or after retries ran out) or ENDED, and just un-pauses a
+     * dead connection when a network stream sat paused long enough for the server to drop it —
+     * which looked like "I can't resume the video". This revives the pipeline first, then plays.
+     */
+    fun resumePlayback() {
+        val player = _activePlayer.value
+        if (player === localPlayer) {
+            prepareForResume()
+        } else {
+            when (player.playbackState) {
+                Player.STATE_IDLE -> player.prepare()
+                Player.STATE_ENDED -> player.seekToDefaultPosition()
+                else -> Unit
+            }
+        }
+        player.play()
+    }
+
+    /** Brings a paused/failed local player back to a state where play() will really play. */
+    private fun prepareForResume() {
+        if (_activePlayer.value !== localPlayer) return
+        val pausedAt = pausedAtElapsed
+        pausedAtElapsed = 0L
+        val pausedForMs = if (pausedAt > 0L) SystemClock.elapsedRealtime() - pausedAt else 0L
+        val isNetwork = lastPlayedUrl?.startsWith("http", ignoreCase = true) == true
+        val hadError = _playbackError.value != null
+        val realResume = hadError || pausedForMs > 10_000L
+
+        when {
+            // Media was cleared (e.g. the player was stopped while paused): load it again.
+            localPlayer.mediaItemCount == 0 -> reloadCurrent()
+            localPlayer.playbackState == Player.STATE_ENDED -> localPlayer.seekToDefaultPosition()
+            localPlayer.playbackState == Player.STATE_IDLE -> {
+                // Error state / retries exhausted. Start over with a fresh retry budget.
+                retryAttempt = 0
+                stallReloads = 0
+                if (hadError || isNetwork) reloadCurrent() else localPlayer.prepare()
+            }
+            isNetwork && (hadError || pausedForMs > STALE_PAUSE_MS) -> reloadCurrent()
+        }
+        if (realResume) scheduleResumeWatchdog()
+    }
+
+    /** One-shot safety net after a resume: if it still hasn't recovered, reload once. */
+    private fun scheduleResumeWatchdog() {
+        resumeWatchdogJob?.cancel()
+        if (lastPlayedUrl?.startsWith("http", ignoreCase = true) != true) return
+        resumeWatchdogJob = scope.launch {
+            delay(RESUME_WATCHDOG_MS)
+            val p = localPlayer
+            if (_activePlayer.value === p && p.playWhenReady &&
+                (p.playbackState == Player.STATE_BUFFERING || p.playbackState == Player.STATE_IDLE)
+            ) {
+                reloadCurrent()
+            }
+        }
+    }
+
+    /** Rebuilds the current item from scratch (same headers/title), keeping the position —
+     *  or jumping to the live edge for live streams, whose old position no longer exists. */
+    private fun reloadCurrent() {
+        val url = lastPlayedUrl ?: return
+        val position = when {
+            localPlayer.isCurrentMediaItemLive -> 0L
+            localPlayer.mediaItemCount > 0 -> localPlayer.currentPosition.coerceAtLeast(0L)
+            else -> _currentPositionFlow.value
+        }
+        val queueContext = androidAutoQueuePosition to androidAutoQueueSize
+        clearError()
+        play(
+            url,
+            position,
+            lastPlayedTitle,
+            forceHlsMimeType = forcedHlsRetry,
+            userAgent = lastPlayedUserAgent,
+            referrer = lastPlayedReferrer,
+            subtitle = lastPlayedSubtitle
+        )
+        updateAndroidAutoQueueContext(queueContext.first, queueContext.second)
     }
 
     fun seekTo(positionMs: Long) {
@@ -813,8 +982,6 @@ class TvExoPlayerManager(
      *  session. Returns null before playback has produced a real session id yet, or if
      *  the device genuinely has no equalizer effect available — both are normal and
      *  the dialog should just show "not available" rather than treating it as an error. */
-    private var equalizerSessionId = 0
-
     private fun ensureEqualizer(): android.media.audiofx.Equalizer? {
         val sessionId = localPlayer.audioSessionId
         if (sessionId == 0) return null
@@ -950,6 +1117,14 @@ class TvExoPlayerManager(
             "Playback error for $lastPlayedUrl: ${error.errorCodeName} — ${error.message}",
             error.cause ?: error
         )
+        // Live stream paused so long that the playlist window moved past our position: just
+        // jump to the live edge and continue — this is not a failure worth a banner.
+        if (error.errorCode == PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW) {
+            val active = _activePlayer.value
+            active.seekToDefaultPosition()
+            active.prepare()
+            return
+        }
         _playbackError.value = friendlyErrorMessage(error)
 
         val isContainerParsingError = when (error.errorCode) {
@@ -989,7 +1164,7 @@ class TvExoPlayerManager(
         }
 
         if (retryAttempt < MAX_RETRY_ATTEMPTS) {
-            val delayMs = 1000L * (1 shl retryAttempt)
+            val delayMs = (1000L * (1 shl retryAttempt)).coerceAtMost(MAX_RETRY_BACKOFF_MS)
             retryAttempt++
             retryJob?.cancel()
             retryJob = scope.launch {
@@ -1408,6 +1583,17 @@ class TvExoPlayerManager(
     fun release() {
         stopProgressTracker()
         retryJob?.cancel()
+        stallJob?.cancel()
+        resumeWatchdogJob?.cancel()
+        networkCallback?.let { cb ->
+            runCatching {
+                (context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager)
+                    .unregisterNetworkCallback(cb)
+            }
+        }
+        networkCallback = null
+        soundFx.release()
+        replayGain.release()
         sleepTimerJob?.cancel()
         mediaSession.release()
         castPlayer?.setSessionAvailabilityListener(null)
