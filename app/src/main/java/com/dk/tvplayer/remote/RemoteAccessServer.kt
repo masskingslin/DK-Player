@@ -585,7 +585,7 @@ class RemoteAccessServer(
             val player = playerManager.activePlayerFlow.value
             when (body.optString("action")) {
                 "toggle" -> { playerManager.togglePlayPause(); null }
-                "play" -> { player.play(); null }
+                "play" -> { playerManager.resumePlayback(); null }
                 "pause" -> { player.pause(); null }
                 "seek" -> { playerManager.seekTo(body.optLong("positionMs", 0L)); null }
                 "seekBy" -> {
