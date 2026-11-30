@@ -80,6 +80,7 @@ class DkPlayerApplication : Application() {
             // whole app down (or leave the other stores uninitialised).
             val inits = listOf<() -> Unit>(
                 { com.dk.tvplayer.player.EqualizerStore.init(this@DkPlayerApplication) },
+                { com.dk.tvplayer.player.SoundEffectsStore.init(this@DkPlayerApplication) },
                 { com.dk.tvplayer.util.DebugLogger.init(this@DkPlayerApplication) },
                 { com.dk.tvplayer.util.AdvancedPrefs.init(this@DkPlayerApplication) },
                 { com.dk.tvplayer.util.ParentalControl.init(this@DkPlayerApplication) },
