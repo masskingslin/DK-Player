@@ -24,6 +24,7 @@ import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -50,6 +51,7 @@ import com.dk.tvplayer.player.EqualizerStore
 import com.dk.tvplayer.ui.TvPlayerViewModel
 import com.dk.tvplayer.ui.components.CurveThumbnail
 import com.dk.tvplayer.ui.components.EqualizerDialog
+import com.dk.tvplayer.ui.components.SoundEffectsDialog
 
 /**
  * Full-screen Equalizer (Settings → Equalizer): every preset with a curve thumbnail, tap to use,
@@ -65,6 +67,7 @@ fun EqualizerScreen(viewModel: TvPlayerViewModel, onBack: () -> Unit) {
     val custom by EqualizerStore.customPresets.collectAsState()
     val hidden by EqualizerStore.hiddenPresets.collectAsState()
     var showMixer by remember { mutableStateOf(false) }
+    var showSoundEffects by remember { mutableStateOf(false) }
     var menuOpen by remember { mutableStateOf(false) }
     var pendingExport by remember { mutableStateOf<String?>(null) }
 
@@ -106,6 +109,9 @@ fun EqualizerScreen(viewModel: TvPlayerViewModel, onBack: () -> Unit) {
                     IconButton(onClick = onBack) { Icon(Icons.Default.Close, contentDescription = "Close") }
                 },
                 actions = {
+                    IconButton(onClick = { showSoundEffects = true }) {
+                        Icon(Icons.Default.VolumeUp, contentDescription = "Sound boost & effects")
+                    }
                     IconButton(onClick = { showMixer = true }) {
                         Icon(Icons.Default.Tune, contentDescription = "Sliders")
                     }
@@ -182,6 +188,13 @@ fun EqualizerScreen(viewModel: TvPlayerViewModel, onBack: () -> Unit) {
                 }
             }
         }
+    }
+
+    if (showSoundEffects) {
+        SoundEffectsDialog(
+            onDismiss = { showSoundEffects = false },
+            onChanged = { viewModel.playerManager.applySoundEffects() }
+        )
     }
 
     if (showMixer) {
