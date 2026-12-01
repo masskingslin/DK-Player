@@ -92,12 +92,17 @@ object SettingsBackupManager {
         }
         root.put("playlists", playlistsArray)
 
+        // Sound boost / night mode / per-folder sound profiles.
+        root.put("soundEffects", com.dk.tvplayer.player.SoundEffectsStore.exportJson())
         return root.toString(2)
     }
 
     fun deserialize(json: String): BackupBundle {
         val root = JSONObject(json)
         val settingsJson = root.optJSONObject("settings") ?: JSONObject()
+        root.optJSONObject("soundEffects")?.let {
+            runCatching { com.dk.tvplayer.player.SoundEffectsStore.importJson(it) }
+        }
 
         val settings = AppSettings(
             hwAcceleration = settingsJson.optBoolean("hwAcceleration", true),
