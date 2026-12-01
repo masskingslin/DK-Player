@@ -47,6 +47,7 @@ import androidx.compose.ui.input.key.type
 import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.platform.LocalFocusManager
 import com.dk.tvplayer.ui.components.AudioTrackDialog
+import com.dk.tvplayer.ui.components.SoundEffectsDialog
 import com.dk.tvplayer.ui.components.VideoFitOptions
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.compose.ui.text.style.TextOverflow
@@ -72,6 +73,21 @@ fun TvMainScreen(viewModel: TvPlayerViewModel) {
     var resizeMode by remember { mutableStateOf(AspectRatioFrameLayout.RESIZE_MODE_FIT) }
     var fitLabel by remember { mutableStateOf<String?>(null) }
     var showAudioDialog by remember { mutableStateOf(false) }
+    var showSoundDialog by remember { mutableStateOf(false) }
+    val soundFx by com.dk.tvplayer.player.SoundEffectsStore.state.collectAsState()
+
+    fun changeBoost(delta: Int) {
+        com.dk.tvplayer.player.SoundEffectsStore.update {
+            it.copy(
+                boostEnabled = true,
+                boostPercent = (it.boostPercent + delta).coerceIn(
+                    com.dk.tvplayer.player.BOOST_MIN_PERCENT,
+                    com.dk.tvplayer.player.UltraAccess.maxBoostPercent()
+                )
+            )
+        }
+        viewModel.playerManager.applySoundEffects()
+    }
 
     fun cycleAspectRatio() {
         val idx = VideoFitOptions.indexOfFirst { it.resizeMode == resizeMode }
@@ -290,9 +306,20 @@ fun TvMainScreen(viewModel: TvPlayerViewModel) {
                 onPreviousChannel = { goToPreviousChannel() },
                 onAspectRatio = { cycleAspectRatio() },
                 onAudioTracks = { showAudioDialog = true },
-                modifier = Modifier.align(Alignment.BottomCenter)
+                modifier = Modifier.align(Alignment.BottomCenter),
+                boostPercent = if (soundFx.boostEnabled) soundFx.boostPercent else 100,
+                onSound = { showSoundDialog = true },
+                onBoostDown = { changeBoost(-10) },
+                onBoostUp = { changeBoost(10) }
             )
         }
+    }
+
+    if (showSoundDialog) {
+        SoundEffectsDialog(
+            onDismiss = { showSoundDialog = false },
+            onChanged = { viewModel.playerManager.applySoundEffects() }
+        )
     }
 
     if (showAudioDialog) {
