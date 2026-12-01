@@ -130,6 +130,7 @@ import com.dk.tvplayer.ui.components.AudioTrackDialog
 import com.dk.tvplayer.ui.components.BookmarksDialog
 import com.dk.tvplayer.ui.components.ControlSettingsDialog
 import com.dk.tvplayer.ui.components.EqualizerDialog
+import com.dk.tvplayer.ui.components.SoundEffectsDialog
 import com.dk.tvplayer.ui.components.ErrorRetryBanner
 import com.dk.tvplayer.ui.components.JumpToTimeDialog
 import com.dk.tvplayer.ui.components.PlaybackSpeedMenu
@@ -257,6 +258,7 @@ fun PhonePlayerScreen(
     var showMoreMenu by remember { mutableStateOf(false) }
     var showJumpToTimeDialog by remember { mutableStateOf(false) }
     var showEqualizerDialog by remember { mutableStateOf(false) }
+    var showSoundEffectsDialog by remember { mutableStateOf(false) }
     var showBookmarksDialog by remember { mutableStateOf(false) }
     var showSavePlaylistDialog by remember { mutableStateOf(false) }
     var showControlSettingsDialog by remember { mutableStateOf(false) }
@@ -312,8 +314,14 @@ fun PhonePlayerScreen(
     var brightnessLevel by remember {
         mutableFloatStateOf(activity?.window?.attributes?.screenBrightness?.takeIf { it in 0f..1f } ?: 0.5f)
     }
+    // 0..1 = system media volume; above 1 = software boost on top of maximum (up to 200%).
+    val soundFx by com.dk.tvplayer.player.SoundEffectsStore.state.collectAsState()
     var volumeLevel by remember {
-        mutableFloatStateOf(audioManager.getStreamVolume(AudioManager.STREAM_MUSIC).toFloat() / maxVolume)
+        val system = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC).toFloat() / maxVolume
+        val fx = com.dk.tvplayer.player.SoundEffectsStore.state.value
+        mutableFloatStateOf(
+            if (system >= 0.999f && fx.boostEnabled && fx.boostPercent > 100) fx.boostPercent / 100f else system
+        )
     }
     var showBrightnessHud by remember { mutableStateOf(false) }
     var showVolumeHud by remember { mutableStateOf(false) }
@@ -424,13 +432,19 @@ fun PhonePlayerScreen(
     }
 
     fun applyVolume(value: Float) {
-        val clamped = value.coerceIn(0f, 1f)
+        val maxLevel = if (soundFx.boostEnabled) com.dk.tvplayer.player.BOOST_MAX_PERCENT / 100f else 1f
+        val clamped = value.coerceIn(0f, maxLevel)
         volumeLevel = clamped
         audioManager.setStreamVolume(
             AudioManager.STREAM_MUSIC,
-            (clamped * maxVolume).roundToInt(),
+            (clamped.coerceAtMost(1f) * maxVolume).roundToInt(),
             0
         )
+        val boostPercent = if (clamped > 1f) (clamped * 100f).roundToInt() else 100
+        if (boostPercent != com.dk.tvplayer.player.SoundEffectsStore.state.value.boostPercent) {
+            com.dk.tvplayer.player.SoundEffectsStore.update { it.copy(boostPercent = boostPercent) }
+            viewModel.playerManager.applySoundEffects()
+        }
     }
 
     // ---- Remember where you stopped (resume later) ----
@@ -721,7 +735,15 @@ fun PhonePlayerScreen(
             enter = fadeIn(),
             exit = fadeOut(),
             modifier = Modifier.align(Alignment.CenterEnd).padding(end = 32.dp)
-        ) { HudPill(icon = Icons.Filled.VolumeUp, progress = volumeLevel) }
+        ) {
+            HudPill(
+                icon = Icons.Filled.VolumeUp,
+                progress = volumeLevel,
+                maxProgress = if (soundFx.boostEnabled) com.dk.tvplayer.player.BOOST_MAX_PERCENT / 100f else 1f,
+                label = "${(volumeLevel * 100f).roundToInt()}%",
+                boosted = volumeLevel > 1f
+            )
+        }
 
         if (isScrubbing) {
             val sign = if (scrubOffsetMs >= 0) "+" else "-"
@@ -860,6 +882,11 @@ fun PhonePlayerScreen(
                                 text = { Text("Equalizer") },
                                 leadingIcon = { Icon(Icons.Filled.Tune, null) },
                                 onClick = { showMoreMenu = false; showEqualizerDialog = true }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Sound boost & effects") },
+                                leadingIcon = { Icon(Icons.Filled.VolumeUp, null) },
+                                onClick = { showMoreMenu = false; showSoundEffectsDialog = true }
                             )
                             DropdownMenuItem(
                                 text = { Text("Add to playlist") },
@@ -1162,6 +1189,19 @@ fun PhonePlayerScreen(
                 onChanged = { viewModel.playerManager.applyEqualizerSettings() }
             )
         }
+        if (showSoundEffectsDialog) {
+            SoundEffectsDialog(
+                onDismiss = { showSoundEffectsDialog = false },
+                onChanged = {
+                    viewModel.playerManager.applySoundEffects()
+                    // Keep the on-screen volume level in step with a boost changed in the sheet.
+                    val fx = com.dk.tvplayer.player.SoundEffectsStore.state.value
+                    if (volumeLevel >= 0.999f || volumeLevel > 1f) {
+                        volumeLevel = if (fx.boostEnabled) fx.boostPercent / 100f else 1f
+                    }
+                }
+            )
+        }
         if (showBookmarksDialog) {
             BookmarksDialog(
                 bookmarks = bookmarks,
@@ -1217,7 +1257,13 @@ fun PhonePlayerScreen(
 
 /** Small pill showing a brightness/volume level while the user drags. */
 @Composable
-private fun HudPill(icon: ImageVector, progress: Float) {
+private fun HudPill(
+    icon: ImageVector,
+    progress: Float,
+    maxProgress: Float = 1f,
+    label: String? = null,
+    boosted: Boolean = false
+) {
     Row(
         modifier = Modifier
             .clip(RoundedCornerShape(20.dp))
@@ -1228,11 +1274,19 @@ private fun HudPill(icon: ImageVector, progress: Float) {
         Icon(icon, contentDescription = null, tint = Color.White, modifier = Modifier.size(22.dp))
         Spacer(modifier = Modifier.width(10.dp))
         LinearProgressIndicator(
-            progress = { progress.coerceIn(0f, 1f) },
-            color = Color.White,
+            progress = { (progress / maxProgress.coerceAtLeast(0.01f)).coerceIn(0f, 1f) },
+            color = if (boosted) Color(0xFFFFA726) else Color.White,
             trackColor = Color.White.copy(alpha = 0.3f),
             modifier = Modifier.width(96.dp)
         )
+        if (label != null) {
+            Spacer(modifier = Modifier.width(10.dp))
+            Text(
+                text = label,
+                color = if (boosted) Color(0xFFFFA726) else Color.White,
+                fontSize = 13.sp
+            )
+        }
     }
 }
 
