@@ -74,10 +74,17 @@ class TvRepository(
             )
         }
 
-    suspend fun loadM3u(inputStream: InputStream) = withContext(Dispatchers.IO) {
+    /** Replaces the IPTV channel list. Returns how many channels were loaded. */
+    suspend fun loadM3u(inputStream: InputStream): Int = withContext(Dispatchers.IO) {
         val parsed = M3uParser.parse(inputStream)
+        // A wrong link often returns an HTML page or an error text instead of a playlist.
+        // Don't wipe the working channel list for that.
+        if (parsed.isEmpty()) {
+            throw java.io.IOException("No channels found at that link — is it an M3U playlist?")
+        }
         channelDao.clearChannels()
         channelDao.insertChannels(parsed)
+        parsed.size
     }
 
     suspend fun scanLocalVideos(): List<LocalVideoItem> = withContext(Dispatchers.IO) {
