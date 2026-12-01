@@ -316,6 +316,44 @@ class MainActivity : FragmentActivity() {
         // and keeps playing regardless of the composition being torn down.
     }
 
+    /**
+     * Volume keys (phone buttons and TV remotes): once the system volume is at maximum, "up"
+     * keeps raising the software boost in 10 % steps up to 200 %, and "down" brings the boost back
+     * to 100 % before the system volume goes down again. Only while something is playing.
+     */
+    override fun onKeyDown(keyCode: Int, event: android.view.KeyEvent?): Boolean {
+        if (isUiReady &&
+            (keyCode == android.view.KeyEvent.KEYCODE_VOLUME_UP || keyCode == android.view.KeyEvent.KEYCODE_VOLUME_DOWN)
+        ) {
+            val manager = viewModel.playerManager
+            val fx = com.dk.tvplayer.player.SoundEffectsStore.state.value
+            if (fx.boostEnabled && manager.isPlayingFlow.value) {
+                val audio = getSystemService(AUDIO_SERVICE) as android.media.AudioManager
+                val atMax = audio.getStreamVolume(android.media.AudioManager.STREAM_MUSIC) >=
+                    audio.getStreamMaxVolume(android.media.AudioManager.STREAM_MUSIC)
+                val current = fx.boostPercent
+                val next = when {
+                    keyCode == android.view.KeyEvent.KEYCODE_VOLUME_UP && atMax &&
+                        current < com.dk.tvplayer.player.UltraAccess.maxBoostPercent() -> current + 10
+                    keyCode == android.view.KeyEvent.KEYCODE_VOLUME_DOWN &&
+                        current > com.dk.tvplayer.player.BOOST_MIN_PERCENT -> current - 10
+                    else -> null
+                }
+                if (next != null) {
+                    val percent = next.coerceIn(
+                        com.dk.tvplayer.player.BOOST_MIN_PERCENT,
+                        com.dk.tvplayer.player.UltraAccess.maxBoostPercent()
+                    )
+                    com.dk.tvplayer.player.SoundEffectsStore.update { it.copy(boostPercent = percent) }
+                    manager.applySoundEffects()
+                    android.widget.Toast.makeText(this, "Volume boost $percent%", android.widget.Toast.LENGTH_SHORT).show()
+                    return true
+                }
+            }
+        }
+        return super.onKeyDown(keyCode, event)
+    }
+
     override fun onStop() {
         super.onStop()
         // Leave local playback running when in PiP, when casting (irrelevant to this
