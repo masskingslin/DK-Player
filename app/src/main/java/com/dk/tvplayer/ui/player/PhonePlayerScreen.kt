@@ -261,6 +261,11 @@ fun PhonePlayerScreen(
     var showEqualizerDialog by remember { mutableStateOf(false) }
     var showSoundEffectsDialog by remember { mutableStateOf(false) }
     var holdSpeedActive by remember { mutableStateOf(false) }
+    // Ultra look: gold accent + glass panels. Free plan keeps the app's own accent colour.
+    val isUltraPlan by com.dk.tvplayer.player.UltraAccess.isUltra.collectAsState()
+    val accentStart = if (isUltraPlan) com.dk.tvplayer.ui.theme.UltraColors.Gold else MaterialTheme.colorScheme.primary
+    val accentEnd = if (isUltraPlan) com.dk.tvplayer.ui.theme.UltraColors.Amber else MaterialTheme.colorScheme.tertiary
+    val onAccent = if (isUltraPlan) com.dk.tvplayer.ui.theme.UltraColors.OnGold else MaterialTheme.colorScheme.onPrimary
     val skipIntroSec by com.dk.tvplayer.util.PlaybackPrefs.skipIntroSeconds.flow.collectAsState()
     val holdScope = androidx.compose.runtime.rememberCoroutineScope()
     val subtitleDelayMs by viewModel.playerManager.subtitleDelayFlow.collectAsState()
@@ -807,7 +812,7 @@ fun PhonePlayerScreen(
                 color = Color.White,
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
-                    .padding(end = 16.dp, bottom = 110.dp)
+                    .padding(end = 16.dp, bottom = 136.dp)
                     .clip(RoundedCornerShape(20.dp))
                     .background(Color.Black.copy(alpha = 0.65f))
                     .clickable {
@@ -821,7 +826,7 @@ fun PhonePlayerScreen(
             SeekPreview(
                 filePath = mediaUrl,
                 positionMs = sliderValue.toLong(),
-                modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 132.dp)
+                modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 156.dp)
             )
         }
 
@@ -846,7 +851,16 @@ fun PhonePlayerScreen(
             exit = fadeOut(),
             modifier = Modifier.fillMaxSize()
         ) {
-            Box(modifier = Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.4f))) {
+            Box(
+                modifier = Modifier.fillMaxSize().background(
+                    androidx.compose.ui.graphics.Brush.verticalGradient(
+                        0f to Color.Black.copy(alpha = 0.80f),
+                        0.28f to Color.Black.copy(alpha = 0.20f),
+                        0.66f to Color.Black.copy(alpha = 0.20f),
+                        1f to Color.Black.copy(alpha = 0.90f)
+                    )
+                )
+            ) {
                 // Top bar
                 Row(
                     modifier = Modifier
@@ -863,6 +877,24 @@ fun PhonePlayerScreen(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f).padding(horizontal = 8.dp)
                     )
+                    if (isUltraPlan) {
+                        Text(
+                            text = "ULTRA",
+                            color = com.dk.tvplayer.ui.theme.UltraColors.OnGold,
+                            fontSize = 10.sp,
+                            fontWeight = androidx.compose.ui.text.font.FontWeight.Bold,
+                            letterSpacing = 1.sp,
+                            modifier = Modifier
+                                .padding(end = 6.dp)
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(
+                                    androidx.compose.ui.graphics.Brush.horizontalGradient(
+                                        listOf(accentStart, accentEnd)
+                                    )
+                                )
+                                .padding(horizontal = 7.dp, vertical = 3.dp)
+                        )
+                    }
                     val hdrLabel = remember(mediaUrl, duration, isPlaying) {
                         viewModel.playerManager.videoDynamicRange()
                     }
@@ -903,7 +935,7 @@ fun PhonePlayerScreen(
                         ControlIcon(
                             icon = if (currentIsFavorite) Icons.Filled.Favorite else Icons.Filled.FavoriteBorder,
                             description = "Favourite",
-                            tint = if (currentIsFavorite) MaterialTheme.colorScheme.primary else Color.White
+                            tint = if (currentIsFavorite) accentStart else Color.White
                         ) { viewModel.toggleFavorite(currentChannel.channelId) }
                     }
                     Box {
@@ -1102,15 +1134,17 @@ fun PhonePlayerScreen(
                     IconButton(
                         onClick = { viewModel.playerManager.togglePlayPause() },
                         modifier = Modifier
-                            .size(72.dp)
+                            .size(76.dp)
                             .clip(CircleShape)
-                            .background(Color.White.copy(alpha = 0.2f))
+                            .background(
+                                androidx.compose.ui.graphics.Brush.linearGradient(listOf(accentStart, accentEnd))
+                            )
                     ) {
                         Icon(
                             imageVector = if (isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
                             contentDescription = if (isPlaying) "Pause" else "Play",
-                            tint = Color.White,
-                            modifier = Modifier.size(44.dp)
+                            tint = onAccent,
+                            modifier = Modifier.size(46.dp)
                         )
                     }
                     if (currentChannel == null && !isLive) {
@@ -1133,12 +1167,16 @@ fun PhonePlayerScreen(
                         .align(Alignment.BottomCenter)
                         .fillMaxWidth()
                         .padding(horizontal = 12.dp, vertical = 8.dp)
+                        .clip(RoundedCornerShape(24.dp))
+                        .background(Color.Black.copy(alpha = 0.45f))
+                        .padding(horizontal = 8.dp, vertical = 4.dp)
                 ) {
                     if (isLive || duration <= 0L) {
                         Text(
-                            text = "LIVE",
-                            color = Color.White,
-                            modifier = Modifier.padding(start = 8.dp, bottom = 4.dp)
+                            text = "● LIVE",
+                            color = Color(0xFFFF5252),
+                            fontWeight = androidx.compose.ui.text.font.FontWeight.Bold,
+                            modifier = Modifier.padding(start = 8.dp, top = 4.dp, bottom = 4.dp)
                         )
                     } else {
                         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1159,8 +1197,8 @@ fun PhonePlayerScreen(
                                 },
                                 valueRange = 0f..duration.toFloat(),
                                 colors = SliderDefaults.colors(
-                                    thumbColor = MaterialTheme.colorScheme.primary,
-                                    activeTrackColor = MaterialTheme.colorScheme.primary,
+                                    thumbColor = accentStart,
+                                    activeTrackColor = accentStart,
                                     inactiveTrackColor = Color.White.copy(alpha = 0.3f)
                                 ),
                                 modifier = Modifier.weight(1f).padding(horizontal = 8.dp)
@@ -1189,11 +1227,12 @@ fun PhonePlayerScreen(
                     ) {
                         Text(
                             text = if (playbackSpeed == 1.0f) "1x" else "${playbackSpeed}x",
-                            color = if (showSpeedMenu) MaterialTheme.colorScheme.primary else Color.White,
+                            color = if (showSpeedMenu) accentStart else Color.White,
                             modifier = Modifier
-                                .clip(RoundedCornerShape(8.dp))
+                                .clip(RoundedCornerShape(50))
+                                .background(Color.White.copy(alpha = 0.12f))
                                 .clickable { showSpeedMenu = !showSpeedMenu }
-                                .padding(horizontal = 12.dp, vertical = 12.dp)
+                                .padding(horizontal = 14.dp, vertical = 8.dp)
                         )
                         ControlIcon(Icons.Filled.ClosedCaption, "Subtitles") { showSubtitleDialog = true }
                         ControlIcon(Icons.Filled.Audiotrack, "Audio track") { showAudioTrackDialog = true }
@@ -1211,7 +1250,7 @@ fun PhonePlayerScreen(
                             icon = if (repeatMode == Player.REPEAT_MODE_ONE) Icons.Filled.RepeatOne else Icons.Filled.Repeat,
                             description = "Repeat",
                             tint = if (repeatMode == Player.REPEAT_MODE_OFF) Color.White.copy(alpha = 0.6f)
-                            else MaterialTheme.colorScheme.primary
+                            else accentStart
                         ) { viewModel.playerManager.cycleRepeatMode() }
                         ControlIcon(Icons.Filled.PictureInPictureAlt, "Picture in picture") {
                             (activity as? MainActivity)?.enterPip()
