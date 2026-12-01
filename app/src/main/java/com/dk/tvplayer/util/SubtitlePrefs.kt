@@ -214,7 +214,12 @@ object SidecarSubtitles {
     )
     private const val MAX_BYTES = 5L * 1024 * 1024
 
-    fun find(context: Context, mediaPath: String, encoding: SubtitleEncoding): List<MediaItem.SubtitleConfiguration> {
+    fun find(
+        context: Context,
+        mediaPath: String,
+        encoding: SubtitleEncoding,
+        delayMs: Long = 0L
+    ): List<MediaItem.SubtitleConfiguration> {
         if (mediaPath.startsWith("http") || mediaPath.startsWith("content:")) return emptyList()
         return runCatching {
             val video = File(mediaPath)
@@ -229,8 +234,11 @@ object SidecarSubtitles {
                 .sortedBy { it.name }
             candidates.mapIndexedNotNull { index, file ->
                 val uri = prepare(context, file, encoding) ?: return@mapIndexedNotNull null
+                val timedUri = if (delayMs != 0L) {
+                    SubtitleShifter.shift(context, uri.toString(), delayMs) ?: uri
+                } else uri
                 val lang = file.nameWithoutExtension.substringAfterLast('.', "").takeIf { it.length in 2..3 }
-                MediaItem.SubtitleConfiguration.Builder(uri)
+                MediaItem.SubtitleConfiguration.Builder(timedUri)
                     .setMimeType(exts.getValue(file.extension.lowercase()))
                     .setLanguage(lang)
                     .setLabel(file.name)

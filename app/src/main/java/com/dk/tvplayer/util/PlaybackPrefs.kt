@@ -102,6 +102,10 @@ object PlaybackPrefs {
     val resumeOnHeadset = boolPref("resumeOnHeadset", false)
     val ignoreHeadsetButtons = boolPref("ignoreHeadsetButtons", false)
 
+    // ---- Player ----
+    /** Length of the "Skip intro" jump in seconds; 0 = button hidden. */
+    val skipIntroSeconds = intPref("skipIntroSec", 85)
+
     // ---- Replay gain ----
     val replayGainEnabled = boolPref("rgEnabled", false)
     val replayGainMode = enumPref("rgMode", ReplayGainMode.TRACK)
@@ -128,7 +132,7 @@ object PlaybackPrefs {
 
     private val all: List<Pref<*>> = listOf(
         resumeAfterCall, stopOnSwipe, digitalPassthrough, preferredAudioLanguage, resumeAudio,
-        detectHeadset, resumeOnHeadset, ignoreHeadsetButtons,
+        detectHeadset, resumeOnHeadset, ignoreHeadsetButtons, skipIntroSeconds,
         replayGainEnabled, replayGainMode, replayPreampDb, defaultReplayGainDb, peakProtection,
         backgroundMode, hardwareAcceleration, videoOrientation, meteredAction,
         savePlaybackHistory, videoQueueHistory, audioQueueHistory, autoRescan, excludedFolders
