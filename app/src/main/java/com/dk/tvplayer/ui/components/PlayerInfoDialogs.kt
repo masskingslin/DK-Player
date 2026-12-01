@@ -25,7 +25,8 @@ import java.util.Locale
 fun VideoInfoDialog(
     videoFormat: Format?,
     audioFormat: Format?,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    dynamicRange: String? = null
 ) {
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -38,6 +39,7 @@ fun VideoInfoDialog(
                     if (videoFormat.width > 0 && videoFormat.height > 0) {
                         InfoLine("Resolution", "${videoFormat.width} × ${videoFormat.height}")
                     }
+                    if (dynamicRange != null) InfoLine("Dynamic range", dynamicRange)
                     if (videoFormat.frameRate > 0f) {
                         InfoLine("Frame rate", String.format(Locale.US, "%.2f fps", videoFormat.frameRate))
                     }

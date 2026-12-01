@@ -11,7 +11,10 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AspectRatio
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Audiotrack
+import androidx.compose.material.icons.filled.Remove
+import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.SkipNext
@@ -19,6 +22,7 @@ import androidx.compose.material.icons.filled.SkipPrevious
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -47,7 +51,12 @@ fun TvPlayerControls(
     onPreviousChannel: () -> Unit,
     onAspectRatio: () -> Unit,
     onAudioTracks: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    // Sound boost (up to 200 %): opens the sound sheet; -/+ change the boost in 10 % steps.
+    boostPercent: Int = 100,
+    onSound: (() -> Unit)? = null,
+    onBoostDown: (() -> Unit)? = null,
+    onBoostUp: (() -> Unit)? = null
 ) {
     Row(
         modifier = modifier
@@ -96,6 +105,37 @@ fun TvPlayerControls(
             size = 52.dp,
             iconSize = 28.dp
         )
+
+        if (onSound != null) {
+            TransportButton(
+                icon = Icons.Default.VolumeUp,
+                contentDescription = "Sound boost and effects",
+                onClick = onSound,
+                size = 52.dp,
+                iconSize = 28.dp
+            )
+        }
+        if (onBoostDown != null && onBoostUp != null) {
+            TransportButton(
+                icon = Icons.Default.Remove,
+                contentDescription = "Lower volume boost",
+                onClick = onBoostDown,
+                size = 44.dp,
+                iconSize = 24.dp
+            )
+            Text(
+                text = "$boostPercent%",
+                color = if (boostPercent > 100) Color(0xFFFFA726) else Color.White,
+                modifier = Modifier.padding(horizontal = 4.dp)
+            )
+            TransportButton(
+                icon = Icons.Default.Add,
+                contentDescription = "Raise volume boost",
+                onClick = onBoostUp,
+                size = 44.dp,
+                iconSize = 24.dp
+            )
+        }
     }
 }
 

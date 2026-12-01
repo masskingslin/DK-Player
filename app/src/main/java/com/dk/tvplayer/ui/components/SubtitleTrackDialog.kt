@@ -30,8 +30,13 @@ fun SubtitleTrackDialog(
     onDismiss: () -> Unit,
     onTrackSelected: (groupIndex: Int, trackIndex: Int) -> Unit,
     onSubtitlesOff: () -> Unit,
-    onLoadExternalSubtitle: (url: String) -> Unit
+    onLoadExternalSubtitle: (url: String) -> Unit,
+    delayMs: Long = 0L,
+    // Returns false when the active subtitles can't be re-timed (embedded in the video).
+    onDelayChange: ((deltaMs: Long) -> Boolean)? = null,
+    onDelayReset: (() -> Unit)? = null
 ) {
+    var syncNote by remember { mutableStateOf<String?>(null) }
     var externalUrl by remember { mutableStateOf("") }
 
     AlertDialog(
@@ -57,6 +62,32 @@ fun SubtitleTrackDialog(
                         )
                         Text(track.label, modifier = Modifier.padding(start = 8.dp))
                     }
+                }
+
+                if (onDelayChange != null) {
+                    HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp))
+                    Text("Subtitle sync", style = MaterialTheme.typography.bodySmall)
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        TextButton(onClick = {
+                            syncNote = if (onDelayChange(-100L)) null else "Only external .srt/.vtt subtitles can be re-timed."
+                        }) { Text("−0.1 s") }
+                        Text(
+                            String.format(java.util.Locale.US, "%+.1f s", delayMs / 1000f),
+                            style = MaterialTheme.typography.titleSmall,
+                            modifier = Modifier.weight(1f),
+                            textAlign = androidx.compose.ui.text.style.TextAlign.Center
+                        )
+                        TextButton(onClick = {
+                            syncNote = if (onDelayChange(100L)) null else "Only external .srt/.vtt subtitles can be re-timed."
+                        }) { Text("+0.1 s") }
+                        if (onDelayReset != null && delayMs != 0L) {
+                            TextButton(onClick = { onDelayReset() }) { Text("Reset") }
+                        }
+                    }
+                    syncNote?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
                 }
 
                 HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp))
