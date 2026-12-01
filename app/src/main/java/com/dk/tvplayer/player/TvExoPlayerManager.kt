@@ -129,6 +129,10 @@ class TvExoPlayerManager(
         private const val RESUME_WATCHDOG_MS = 12_000L
         private const val STALL_WATCHDOG_MS = 25_000L
         private const val MAX_STALL_RELOADS = 3
+        private const val RESUME_PREFS = "dk_last_playback"
+        private const val FADE_IN_MS = 700L
+        private const val FADE_OUT_END_MS = 3_000L
+        private const val SLEEP_FADE_SEC = 8L
 
         // ---- Android Auto ----
         // The package Android Auto's phone-side app connects to media sessions with.
@@ -225,9 +229,20 @@ class TvExoPlayerManager(
             } else {
                 // Default tuned for unreliable IPTV: keep 30-60 s buffered and, after a stall,
                 // refill 8 s before resuming (the stock 5 s made playback stutter in a loop).
+                // On a metered (mobile data) connection buffer less ahead, so a skipped or
+                // abandoned video wastes less data; on Wi-Fi keep the larger buffer.
+                val metered = runCatching {
+                    (context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager)
+                        .isActiveNetworkMetered
+                }.getOrDefault(false)
                 setLoadControl(
                     androidx.media3.exoplayer.DefaultLoadControl.Builder()
-                        .setBufferDurationsMs(30_000, 60_000, 3_000, 8_000)
+                        .setBufferDurationsMs(
+                            if (metered) 15_000 else 30_000,
+                            if (metered) 30_000 else 60_000,
+                            3_000,
+                            8_000
+                        )
                         .build()
                 )
             }
@@ -256,6 +271,16 @@ class TvExoPlayerManager(
     // Wall-clock (elapsedRealtime) moment playback was last paused; 0 = not paused / consumed.
     private var pausedAtElapsed = 0L
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private var lastNetwork: Network? = null
+    private var fadeJob: kotlinx.coroutines.Job? = null
+    private var endFadeActive = false
+    private var speedBeforeHold: Float? = null
+    private var progressTicks = 0
+
+    // Subtitle sync (external .srt/.vtt only): shifts every cue by this many ms.
+    private val _subtitleDelayMs = MutableStateFlow(0L)
+    val subtitleDelayFlow: StateFlow<Long> = _subtitleDelayMs.asStateFlow()
+    private var externalSubtitleUrl: String? = null
 
     private var castPlayer: CastPlayer? = null
     private var castAudioOnlyEnabled = false
@@ -422,6 +447,31 @@ class TvExoPlayerManager(
                 .build()
         }
 
+        // After the app process was killed while paused, a media button / notification "play"
+        // lands here with an empty playlist: hand back the last item and position we saved.
+        override fun onPlaybackResumption(
+            mediaSession: MediaSession,
+            controller: MediaSession.ControllerInfo,
+            isForPlayback: Boolean
+        ): ListenableFuture<MediaSession.MediaItemsWithStartPosition> {
+            val saved = context.getSharedPreferences(RESUME_PREFS, Context.MODE_PRIVATE)
+            val url = saved.getString("url", null)
+            if (url.isNullOrBlank()) {
+                return Futures.immediateFailedFuture(UnsupportedOperationException("Nothing to resume"))
+            }
+            val title = saved.getString("title", null) ?: ""
+            val position = saved.getLong("pos", 0L).coerceAtLeast(0L)
+            lastPlayedUrl = url
+            lastPlayedTitle = title
+            val item = MediaItem.Builder()
+                .setUri(url)
+                .setMediaMetadata(MediaMetadata.Builder().setTitle(title).build())
+                .build()
+            return Futures.immediateFuture(
+                MediaSession.MediaItemsWithStartPosition(listOf(item), 0, position)
+            )
+        }
+
         override fun onDisconnected(session: MediaSession, controller: MediaSession.ControllerInfo) {
             if (isAndroidAutoController(controller)) {
                 // Drop back to the un-truncated title/subtitle now that the car (the
@@ -498,6 +548,24 @@ class TvExoPlayerManager(
             val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
             val callback = object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
+                    val switched = lastNetwork != null && lastNetwork != network
+                    lastNetwork = network
+                    if (switched) {
+                        // Wi-Fi <-> mobile data: the old connection is gone, so a stream that
+                        // doesn't recover by itself within a few seconds is reloaded.
+                        scope.launch {
+                            if (_activePlayer.value !== localPlayer ||
+                                lastPlayedUrl?.startsWith("http", ignoreCase = true) != true
+                            ) return@launch
+                            delay(5_000)
+                            val p = localPlayer
+                            if (p.playWhenReady && (p.playbackState == Player.STATE_BUFFERING ||
+                                    p.playbackState == Player.STATE_IDLE)
+                            ) {
+                                reloadCurrent()
+                            }
+                        }
+                    }
                     scope.launch {
                         if (_activePlayer.value === localPlayer &&
                             _playbackError.value != null &&
@@ -566,6 +634,7 @@ class TvExoPlayerManager(
                         }
                     } else {
                         stopProgressTracker()
+                        persistResumePoint()
                     }
                 }
             }
@@ -693,10 +762,16 @@ class TvExoPlayerManager(
         // A-B loop points are positions within one specific item — a different item
         // would seek to meaningless spots. Same-URL replays (error retries, cast
         // handoff) keep the loop.
-        if (url != lastPlayedUrl) {
+        val isNewItem = url != lastPlayedUrl
+        if (isNewItem) {
             _abRepeatState.value = AbRepeatState()
             stallReloads = 0
+            _subtitleDelayMs.value = 0L
+            externalSubtitleUrl = null
+            endFadeActive = false
         }
+        // Per-folder sound profile (or the global settings) for whatever is about to play.
+        SoundEffectsStore.selectFor(url)
         pausedAtElapsed = 0L
         resumeWatchdogJob?.cancel()
         lastPlayedUrl = url
@@ -743,7 +818,7 @@ class TvExoPlayerManager(
         // "Auto load subtitles": pick up Movie.srt / Movie.en.vtt etc. sitting next to a local video.
         if (com.dk.tvplayer.util.SubtitlePrefs.autoLoad.value) {
             val sidecars = com.dk.tvplayer.util.SidecarSubtitles.find(
-                context, url, com.dk.tvplayer.util.SubtitlePrefs.encoding.value
+                context, url, com.dk.tvplayer.util.SubtitlePrefs.encoding.value, _subtitleDelayMs.value
             )
             if (sidecars.isNotEmpty()) mediaItemBuilder.setSubtitleConfigurations(sidecars)
         }
@@ -791,7 +866,108 @@ class TvExoPlayerManager(
         _playbackSpeed.value = speedToApply
         target.setPlaybackSpeed(speedToApply)
         refreshSessionMetadataForCar()
+        applySoundEffects()
+        if (isNewItem && SoundEffectsStore.state.value.fade && target === localPlayer) {
+            fadeVolume(0f, 1f, FADE_IN_MS)
+        } else {
+            fadeJob?.cancel()
+            replayGain.setFade(1f)
+        }
     }
+
+    // ---- Fades ----
+
+    /** Ramps the player volume multiplier from [from] to [to] over [durationMs]. */
+    private fun fadeVolume(from: Float, to: Float, durationMs: Long, onDone: (() -> Unit)? = null) {
+        fadeJob?.cancel()
+        fadeJob = scope.launch {
+            val steps = (durationMs / 40L).toInt().coerceAtLeast(1)
+            for (i in 0..steps) {
+                replayGain.setFade(from + (to - from) * i / steps)
+                if (i < steps) delay(40)
+            }
+            onDone?.invoke()
+        }
+    }
+
+    // ---- Last-played point (for resume after the process was killed) ----
+
+    private fun persistResumePoint() {
+        val url = lastPlayedUrl ?: return
+        if (!url.startsWith("/") && !url.startsWith("http", ignoreCase = true)) return
+        val position = _activePlayer.value.currentPosition.coerceAtLeast(0L)
+        context.getSharedPreferences(RESUME_PREFS, Context.MODE_PRIVATE).edit()
+            .putString("url", url)
+            .putString("title", lastPlayedTitle ?: "")
+            .putLong("pos", if (_activePlayer.value.isCurrentMediaItemLive) 0L else position)
+            .apply()
+    }
+
+    // ---- Frame step, speed hold, HDR label ----
+
+    /** While paused, step one frame forward/back (needs an exact seek, restored afterwards). */
+    fun stepFrame(forward: Boolean) {
+        val player = _activePlayer.value
+        if (player !== localPlayer || player.isCurrentMediaItemLive) return
+        player.pause()
+        val fps = (_videoFrameRateFlow.value ?: 30f).coerceIn(10f, 120f)
+        val frameMs = (1000f / fps).toLong().coerceAtLeast(1L)
+        val previous = localPlayer.seekParameters
+        localPlayer.setSeekParameters(SeekParameters.EXACT)
+        val target = (player.currentPosition + if (forward) frameMs else -frameMs).coerceAtLeast(0L)
+        player.seekTo(target)
+        _currentPositionFlow.value = target
+        scope.launch {
+            delay(600)
+            localPlayer.setSeekParameters(previous)
+        }
+    }
+
+    /** Long-press "hold for 2x": remembers the speed and restores it on release. */
+    fun beginSpeedHold(speed: Float = 2f) {
+        if (speedBeforeHold == null) speedBeforeHold = _playbackSpeed.value
+        setPlaybackSpeed(speed)
+    }
+
+    fun endSpeedHold() {
+        speedBeforeHold?.let { setPlaybackSpeed(it) }
+        speedBeforeHold = null
+    }
+
+    /** "Dolby Vision", "HDR10", "HLG HDR" — or null for plain SDR / unknown. */
+    fun videoDynamicRange(): String? {
+        val format = localPlayer.videoFormat ?: return null
+        if (format.sampleMimeType == MimeTypes.VIDEO_DOLBY_VISION) return "Dolby Vision"
+        return when (format.colorInfo?.colorTransfer) {
+            C.COLOR_TRANSFER_ST2084 -> "HDR10"
+            C.COLOR_TRANSFER_HLG -> "HLG HDR"
+            else -> null
+        }
+    }
+
+    // ---- Subtitle sync ----
+
+    /**
+     * Shifts external subtitles by [deltaMs] (positive = later). Works for sidecar files next to a
+     * local video and for subtitles loaded from a file/URL; subtitles embedded in the video
+     * can't be re-timed, so this returns false for those.
+     */
+    fun adjustSubtitleDelay(deltaMs: Long): Boolean {
+        val url = lastPlayedUrl ?: return false
+        val external = externalSubtitleUrl
+        // Remote subtitle URLs can't be re-timed here (no network on the UI thread).
+        if (external != null && external.startsWith("http", ignoreCase = true)) return false
+        val hasSidecar = external == null &&
+            com.dk.tvplayer.util.SidecarSubtitles.find(
+                context, url, com.dk.tvplayer.util.SubtitlePrefs.encoding.value, 0L
+            ).isNotEmpty()
+        if (external == null && !hasSidecar) return false
+        _subtitleDelayMs.value = (_subtitleDelayMs.value + deltaMs).coerceIn(-60_000L, 60_000L)
+        if (external != null) loadExternalSubtitle(external) else reloadCurrent(keepPaused = true)
+        return true
+    }
+
+    fun resetSubtitleDelay(): Boolean = adjustSubtitleDelay(-_subtitleDelayMs.value)
 
     /** Title/URL of whatever was last started via [play] — used by remote access. */
     val currentMediaTitle: String? get() = lastPlayedTitle
@@ -852,6 +1028,10 @@ class TvExoPlayerManager(
             isNetwork && (hadError || pausedForMs > STALE_PAUSE_MS) -> reloadCurrent()
         }
         if (realResume) scheduleResumeWatchdog()
+        // Ease back in after a pause (not after errors) instead of snapping to full volume.
+        if (pausedAt > 0L && !hadError && SoundEffectsStore.state.value.fade) {
+            fadeVolume(0f, 1f, FADE_IN_MS)
+        }
     }
 
     /** One-shot safety net after a resume: if it still hasn't recovered, reload once. */
@@ -871,7 +1051,7 @@ class TvExoPlayerManager(
 
     /** Rebuilds the current item from scratch (same headers/title), keeping the position —
      *  or jumping to the live edge for live streams, whose old position no longer exists. */
-    private fun reloadCurrent() {
+    private fun reloadCurrent(keepPaused: Boolean = false) {
         val url = lastPlayedUrl ?: return
         val position = when {
             localPlayer.isCurrentMediaItemLive -> 0L
@@ -890,6 +1070,7 @@ class TvExoPlayerManager(
             subtitle = lastPlayedSubtitle
         )
         updateAndroidAutoQueueContext(queueContext.first, queueContext.second)
+        if (keepPaused) localPlayer.playWhenReady = false
     }
 
     fun seekTo(positionMs: Long) {
@@ -1093,6 +1274,24 @@ class TvExoPlayerManager(
                     player.seekTo(ab.pointAMs)
                 }
 
+                // Audio files: ease the volume down over the last few seconds of the track.
+                if (SoundEffectsStore.state.value.fade && player === localPlayer &&
+                    fadeJob?.isActive != true && !player.isCurrentMediaItemLive
+                ) {
+                    val total = player.duration
+                    val left = total - player.currentPosition
+                    val isAudio = lastPlayedUrl?.substringAfterLast('.', "")?.lowercase() in
+                        setOf("mp3", "m4a", "flac", "ogg", "opus", "aac", "wav", "wma")
+                    if (isAudio && total > 0 && left in 0..FADE_OUT_END_MS) {
+                        endFadeActive = true
+                        replayGain.setFade(left / FADE_OUT_END_MS.toFloat())
+                    } else if (endFadeActive) {
+                        endFadeActive = false
+                        replayGain.setFade(1f)
+                    }
+                }
+                if (++progressTicks % 10 == 0) persistResumePoint()
+
                 delay(500)
             }
         }
@@ -1293,13 +1492,21 @@ class TvExoPlayerManager(
     fun loadExternalSubtitle(subtitleUrl: String, languageLabel: String = "External") {
         val currentUrl = lastPlayedUrl ?: return
         val position = localPlayer.currentPosition
+        val wasPlaying = localPlayer.playWhenReady
+        externalSubtitleUrl = subtitleUrl
         val mimeType = when {
             subtitleUrl.endsWith(".vtt", ignoreCase = true) -> MimeTypes.TEXT_VTT
             subtitleUrl.endsWith(".ttml", ignoreCase = true) || subtitleUrl.endsWith(".xml", ignoreCase = true) ->
                 MimeTypes.APPLICATION_TTML
             else -> MimeTypes.APPLICATION_SUBRIP
         }
-        val subtitleConfig = MediaItem.SubtitleConfiguration.Builder(Uri.parse(subtitleUrl))
+        val shiftMs = _subtitleDelayMs.value
+        val subtitleUri = if (shiftMs != 0L) {
+            com.dk.tvplayer.util.SubtitleShifter.shift(context, subtitleUrl, shiftMs) ?: Uri.parse(subtitleUrl)
+        } else {
+            Uri.parse(subtitleUrl)
+        }
+        val subtitleConfig = MediaItem.SubtitleConfiguration.Builder(subtitleUri)
             .setMimeType(mimeType)
             .setLanguage(languageLabel)
             .setSelectionFlags(C.SELECTION_FLAG_DEFAULT)
@@ -1311,7 +1518,7 @@ class TvExoPlayerManager(
             .build()
         localPlayer.setMediaItem(mediaItem, position)
         localPlayer.prepare()
-        localPlayer.playWhenReady = true
+        localPlayer.playWhenReady = wasPlaying
     }
 
     // ---- Sleep timer ----
@@ -1325,15 +1532,24 @@ class TvExoPlayerManager(
                 delay(1000)
                 remaining -= 1
                 _sleepTimerRemainingSec.value = remaining
+                if (remaining == SLEEP_FADE_SEC && SoundEffectsStore.state.value.fade &&
+                    _activePlayer.value === localPlayer && localPlayer.isPlaying
+                ) {
+                    fadeVolume(1f, 0f, SLEEP_FADE_SEC * 1000L)
+                }
             }
             if (isActive) {
                 _activePlayer.value.pause()
                 _sleepTimerRemainingSec.value = null
+                fadeJob?.cancel()
+                replayGain.setFade(1f)
             }
         }
     }
 
     fun cancelSleepTimer() {
+        fadeJob?.cancel()
+        replayGain.setFade(1f)
         sleepTimerJob?.cancel()
         sleepTimerJob = null
         _sleepTimerRemainingSec.value = null
@@ -1584,6 +1800,7 @@ class TvExoPlayerManager(
         stopProgressTracker()
         retryJob?.cancel()
         stallJob?.cancel()
+        fadeJob?.cancel()
         resumeWatchdogJob?.cancel()
         networkCallback?.let { cb ->
             runCatching {

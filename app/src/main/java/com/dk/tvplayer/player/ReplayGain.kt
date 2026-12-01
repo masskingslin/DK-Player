@@ -31,6 +31,14 @@ class ReplayGain(private val player: ExoPlayer) {
     private var enhancer: LoudnessEnhancer? = null
     private var enhancerSession = 0
 
+    // Multiplier for fade-in / fade-out (1 = no fade), see TvExoPlayerManager.fadeVolume.
+    @Volatile private var fade = 1f
+
+    fun setFade(value: Float) {
+        fade = value.coerceIn(0f, 1f)
+        apply()
+    }
+
     /** A new item started: forget the previous item's tags and apply the default. */
     fun onNewItem() {
         trackGain = null; albumGain = null; trackPeak = null; albumPeak = null
@@ -58,10 +66,10 @@ class ReplayGain(private val player: ExoPlayer) {
         gainDb += SoundEffectsStore.state.value.boostGainDb
 
         if (gainDb <= 0f) {
-            player.volume = 10f.pow(gainDb / 20f).coerceIn(0f, 1f)
+            player.volume = 10f.pow(gainDb / 20f).coerceIn(0f, 1f) * fade
             enhancer?.enabled = false
         } else {
-            player.volume = 1f
+            player.volume = fade
             boost(gainDb)
         }
     }
