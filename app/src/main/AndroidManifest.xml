@@ -83,6 +83,16 @@
             </intent-filter>
         </service>
 
+        <!-- Lets a headset / Bluetooth / notification "play" press restart the last video
+             (via MediaSession.Callback.onPlaybackResumption) even after the app was killed. -->
+        <receiver
+            android:name="androidx.media3.session.MediaButtonReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MEDIA_BUTTON" />
+            </intent-filter>
+        </receiver>
+
         <!-- "Pop-Up player": draggable floating video window over other apps -->
         <service
             android:name=".remote.RemoteAccessService"
