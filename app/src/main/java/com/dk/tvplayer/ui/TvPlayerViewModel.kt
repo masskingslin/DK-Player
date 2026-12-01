@@ -651,7 +651,8 @@ class TvPlayerViewModel(
     }
 
     fun importM3u(inputStream: InputStream) {
-        viewModelScope.launch { repository.loadM3u(inputStream) }
+        // An empty/non-playlist file now throws instead of wiping the channel list; ignore it here.
+        viewModelScope.launch { runCatching { repository.loadM3u(inputStream) } }
     }
 
     /**
@@ -667,7 +668,10 @@ class TvPlayerViewModel(
                 .readTimeout(120, java.util.concurrent.TimeUnit.SECONDS)
                 .writeTimeout(30, java.util.concurrent.TimeUnit.SECONDS)
                 .build()
-            val request = Request.Builder().url(url).build()
+            // Many IPTV panels reject OkHttp's default User-Agent; identify like a normal player.
+            val request = Request.Builder().url(url)
+                .header("User-Agent", "VLC/3.0.20 LibVLC/3.0.20")
+                .build()
             client.newCall(request).execute().use { response ->
                 if (!response.isSuccessful) {
                     throw IOException("Server returned HTTP ${response.code}")
@@ -678,9 +682,17 @@ class TvPlayerViewModel(
         }
     }
 
-    fun importM3uFromUrl(url: String, onComplete: (success: Boolean, errorMessage: String?) -> Unit) {
+    fun importM3uFromUrl(
+        url: String,
+        // Declared before onComplete so existing `importM3uFromUrl(url) { ok, err -> … }`
+        // trailing-lambda callers keep binding to onComplete.
+        onLoaded: (channelCount: Int) -> Unit = {},
+        onComplete: (success: Boolean, errorMessage: String?) -> Unit
+    ) {
         viewModelScope.launch {
-            val result = runCatching { fetchM3uStream(url) { stream -> repository.loadM3u(stream) } }
+            val result = runCatching {
+                fetchM3uStream(url) { stream -> onLoaded(repository.loadM3u(stream)) }
+            }
             onComplete(result.isSuccess, result.exceptionOrNull()?.message)
         }
     }
