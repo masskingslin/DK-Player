@@ -396,7 +396,10 @@ class RemoteAccessServer(
     private fun volumePercent(): Int {
         val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
         val max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
-        return am.getStreamVolume(AudioManager.STREAM_MUSIC) * 100 / max
+        val system = am.getStreamVolume(AudioManager.STREAM_MUSIC) * 100 / max
+        val fx = com.dk.tvplayer.player.SoundEffectsStore.state.value
+        // Above 100 = software boost on top of the maximum system volume.
+        return if (system >= 100 && fx.boostEnabled && fx.boostPercent > 100) fx.boostPercent else system
     }
 
     private fun statusJson(): JSONObject = JSONObject()
@@ -599,8 +602,12 @@ class RemoteAccessServer(
                 "volume" -> {
                     val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
                     val max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
-                    val level = (body.optInt("percent", 50).coerceIn(0, 100) * max / 100)
+                    val percent = body.optInt("percent", 50).coerceIn(0, com.dk.tvplayer.player.UltraAccess.maxBoostPercent())
+                    val level = (percent.coerceAtMost(100) * max / 100)
                     am.setStreamVolume(AudioManager.STREAM_MUSIC, level, 0)
+                    val boost = if (percent > 100) percent else 100
+                    com.dk.tvplayer.player.SoundEffectsStore.update { it.copy(boostPercent = boost) }
+                    playerManager.applySoundEffects()
                     null
                 }
                 "playMedia" -> {
