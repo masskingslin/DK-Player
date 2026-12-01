@@ -115,19 +115,30 @@ fun HomeHubScreen(
                 viewModel.addCustomStream(name, url)
                 showDialog = false
             },
-            onLoadAsPlaylist = { url ->
-                showDialog = false
-                viewModel.importM3uFromUrl(url) { success, error ->
-                    coroutineScope.launch {
-                        snackbarHostState.showSnackbar(
-                            if (success) {
-                                "Playlist loaded — check Videos → IPTV Channels"
-                            } else {
-                                "Couldn't load playlist: ${error ?: "Unknown error"}"
+            onLoadAsPlaylist = { url, done ->
+                // The sheet stays open (with a spinner) until this finishes; on failure it shows
+                // the error inline so the link can be fixed without retyping everything.
+                var channelCount = 0
+                viewModel.importM3uFromUrl(
+                    url,
+                    onComplete = { success, error ->
+                        done(success, error)
+                        if (success) {
+                            coroutineScope.launch {
+                                snackbarHostState.showSnackbar(
+                                    "Loaded $channelCount channels — find them under Videos → IPTV Channels"
+                                )
                             }
-                        )
-                    }
-                }
+                        }
+                    },
+                    onLoaded = { channelCount = it }
+                )
+            },
+            onPlayNow = { name, url ->
+                showDialog = false
+                val vodExtensions = listOf(".mp4", ".mkv", ".avi", ".mov", ".webm", ".mp3", ".m4a", ".flac")
+                val isVod = vodExtensions.any { url.substringBefore('?').endsWith(it, ignoreCase = true) }
+                onPlayMedia(url, name, !isVod)
             }
         )
     }
