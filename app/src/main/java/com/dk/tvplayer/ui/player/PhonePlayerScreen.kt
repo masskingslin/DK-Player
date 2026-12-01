@@ -130,6 +130,7 @@ import com.dk.tvplayer.ui.components.AudioTrackDialog
 import com.dk.tvplayer.ui.components.BookmarksDialog
 import com.dk.tvplayer.ui.components.ControlSettingsDialog
 import com.dk.tvplayer.ui.components.EqualizerDialog
+import com.dk.tvplayer.ui.components.SeekPreview
 import com.dk.tvplayer.ui.components.SoundEffectsDialog
 import com.dk.tvplayer.ui.components.ErrorRetryBanner
 import com.dk.tvplayer.ui.components.JumpToTimeDialog
@@ -259,6 +260,10 @@ fun PhonePlayerScreen(
     var showJumpToTimeDialog by remember { mutableStateOf(false) }
     var showEqualizerDialog by remember { mutableStateOf(false) }
     var showSoundEffectsDialog by remember { mutableStateOf(false) }
+    var holdSpeedActive by remember { mutableStateOf(false) }
+    val skipIntroSec by com.dk.tvplayer.util.PlaybackPrefs.skipIntroSeconds.flow.collectAsState()
+    val holdScope = androidx.compose.runtime.rememberCoroutineScope()
+    val subtitleDelayMs by viewModel.playerManager.subtitleDelayFlow.collectAsState()
     var showBookmarksDialog by remember { mutableStateOf(false) }
     var showSavePlaylistDialog by remember { mutableStateOf(false) }
     var showControlSettingsDialog by remember { mutableStateOf(false) }
@@ -432,7 +437,7 @@ fun PhonePlayerScreen(
     }
 
     fun applyVolume(value: Float) {
-        val maxLevel = if (soundFx.boostEnabled) com.dk.tvplayer.player.BOOST_MAX_PERCENT / 100f else 1f
+        val maxLevel = if (soundFx.boostEnabled) com.dk.tvplayer.player.UltraAccess.maxBoostPercent() / 100f else 1f
         val clamped = value.coerceIn(0f, maxLevel)
         volumeLevel = clamped
         audioManager.setStreamVolume(
@@ -444,6 +449,14 @@ fun PhonePlayerScreen(
         if (boostPercent != com.dk.tvplayer.player.SoundEffectsStore.state.value.boostPercent) {
             com.dk.tvplayer.player.SoundEffectsStore.update { it.copy(boostPercent = boostPercent) }
             viewModel.playerManager.applySoundEffects()
+        }
+    }
+
+    // Hardware volume keys (see MainActivity) and the sound sheet can change the boost while
+    // this screen is open: keep the on-screen level honest.
+    LaunchedEffect(soundFx.boostPercent, soundFx.boostEnabled) {
+        if (volumeLevel >= 0.999f) {
+            volumeLevel = if (soundFx.boostEnabled) soundFx.boostPercent / 100f else 1f
         }
     }
 
@@ -537,6 +550,12 @@ fun PhonePlayerScreen(
                     Key.C -> {
                         showSubtitleDialog = true; true
                     }
+                    Key.Comma -> {
+                        viewModel.playerManager.stepFrame(false); true
+                    }
+                    Key.Period -> {
+                        viewModel.playerManager.stepFrame(true); true
+                    }
                     Key.F -> {
                         activity?.let { toggleScreenOrientation(it) }; true
                     }
@@ -554,6 +573,24 @@ fun PhonePlayerScreen(
             // double-tap on the left/right half seeks -10s / +10s.
             .pointerInput(isLocked, uiState.appSettings.doubleTapSeekEnabled, isLive) {
                 detectTapGestures(
+                    // Press and hold = temporary 2x speed, released = back to normal.
+                    onPress = {
+                        if (!isLocked && !isLive) {
+                            val holdJob = holdScope.launch {
+                                delay(450)
+                                holdSpeedActive = true
+                                viewModel.playerManager.beginSpeedHold(2f)
+                            }
+                            tryAwaitRelease()
+                            holdJob.cancel()
+                            if (holdSpeedActive) {
+                                holdSpeedActive = false
+                                viewModel.playerManager.endSpeedHold()
+                            }
+                        }
+                    },
+                    // Swallows the "tap" that would otherwise fire when a long hold is released.
+                    onLongPress = { },
                     onTap = {
                         if (isLocked) showUnlockButton = true else showControls = !showControls
                     },
@@ -739,9 +776,52 @@ fun PhonePlayerScreen(
             HudPill(
                 icon = Icons.Filled.VolumeUp,
                 progress = volumeLevel,
-                maxProgress = if (soundFx.boostEnabled) com.dk.tvplayer.player.BOOST_MAX_PERCENT / 100f else 1f,
+                maxProgress = if (soundFx.boostEnabled) com.dk.tvplayer.player.UltraAccess.maxBoostPercent() / 100f else 1f,
                 label = "${(volumeLevel * 100f).roundToInt()}%",
                 boosted = volumeLevel > 1f
+            )
+        }
+
+        AnimatedVisibility(
+            visible = holdSpeedActive,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier.align(Alignment.TopCenter).padding(top = 56.dp)
+        ) {
+            Text(
+                text = "2x  ▶▶",
+                color = Color.White,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(20.dp))
+                    .background(Color.Black.copy(alpha = 0.6f))
+                    .padding(horizontal = 14.dp, vertical = 8.dp)
+            )
+        }
+
+        // "Skip intro": a jump-ahead button for the first minutes of long videos (episodes, films).
+        if (skipIntroSec > 0 && !isLive && !isLocked && duration > 15 * 60_000L &&
+            currentPosition in 3_000L..240_000L
+        ) {
+            Text(
+                text = "Skip ${skipIntroSec}s  ▶▶",
+                color = Color.White,
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(end = 16.dp, bottom = 110.dp)
+                    .clip(RoundedCornerShape(20.dp))
+                    .background(Color.Black.copy(alpha = 0.65f))
+                    .clickable {
+                        viewModel.playerManager.seekTo(currentPosition + skipIntroSec * 1000L)
+                    }
+                    .padding(horizontal = 16.dp, vertical = 10.dp)
+            )
+        }
+
+        if (isDraggingSlider && !isLive && mediaUrl.startsWith("/")) {
+            SeekPreview(
+                filePath = mediaUrl,
+                positionMs = sliderValue.toLong(),
+                modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 132.dp)
             )
         }
 
@@ -783,6 +863,21 @@ fun PhonePlayerScreen(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f).padding(horizontal = 8.dp)
                     )
+                    val hdrLabel = remember(mediaUrl, duration, isPlaying) {
+                        viewModel.playerManager.videoDynamicRange()
+                    }
+                    if (hdrLabel != null) {
+                        Text(
+                            text = if (hdrLabel == "Dolby Vision") "DV" else "HDR",
+                            color = Color.Black,
+                            fontSize = 11.sp,
+                            modifier = Modifier
+                                .padding(end = 6.dp)
+                                .clip(RoundedCornerShape(4.dp))
+                                .background(Color(0xFFFFC107))
+                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                        )
+                    }
                     if (isCastAvailable && uiState.appSettings.wirelessCastingEnabled && !castButtonFailed) {
                         AndroidView(
                             factory = { ctx ->
@@ -929,6 +1024,43 @@ fun PhonePlayerScreen(
                                             context.startService(Intent(context, FloatingPlayerService::class.java))
                                             activity?.moveTaskToBack(true)
                                         }
+                                    }
+                                }
+                            )
+                            if (!isLive && !isPlaying) {
+                                // Menu stays open so frames can be stepped repeatedly.
+                                DropdownMenuItem(
+                                    text = { Text("Previous frame") },
+                                    leadingIcon = { Icon(Icons.Filled.SkipPrevious, null) },
+                                    onClick = { viewModel.playerManager.stepFrame(false) }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Next frame") },
+                                    leadingIcon = { Icon(Icons.Filled.SkipNext, null) },
+                                    onClick = { viewModel.playerManager.stepFrame(true) }
+                                )
+                            }
+                            DropdownMenuItem(
+                                text = { Text(if (skipIntroSec > 0) "Skip button: ${skipIntroSec}s" else "Skip button: off") },
+                                leadingIcon = { Icon(Icons.Filled.SkipNext, null) },
+                                onClick = {
+                                    // Cycles 85 s -> 30 s -> 60 s -> 90 s -> 120 s -> off.
+                                    val steps = listOf(85, 30, 60, 90, 120, 0)
+                                    val next = steps[(steps.indexOf(skipIntroSec) + 1).mod(steps.size)]
+                                    com.dk.tvplayer.util.PlaybackPrefs.skipIntroSeconds.set(next)
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Take screenshot") },
+                                leadingIcon = { Icon(Icons.Filled.Info, null) },
+                                onClick = {
+                                    showMoreMenu = false
+                                    captureVideoFrame(context, playerViewRef) { ok ->
+                                        Toast.makeText(
+                                            context,
+                                            if (ok) "Screenshot saved to Pictures" else "Couldn't capture this frame",
+                                            Toast.LENGTH_SHORT
+                                        ).show()
                                     }
                                 }
                             )
@@ -1155,7 +1287,10 @@ fun PhonePlayerScreen(
                 onLoadExternalSubtitle = { url ->
                     viewModel.playerManager.loadExternalSubtitle(url)
                     showSubtitleDialog = false
-                }
+                },
+                delayMs = subtitleDelayMs,
+                onDelayChange = { delta -> viewModel.playerManager.adjustSubtitleDelay(delta) },
+                onDelayReset = { viewModel.playerManager.resetSubtitleDelay() }
             )
         }
         if (showSleepTimerDialog) {
@@ -1246,7 +1381,8 @@ fun PhonePlayerScreen(
             VideoInfoDialog(
                 videoFormat = viewModel.playerManager.currentVideoFormat(),
                 audioFormat = viewModel.playerManager.currentAudioFormat(),
-                onDismiss = { showVideoInfoDialog = false }
+                onDismiss = { showVideoInfoDialog = false },
+                dynamicRange = viewModel.playerManager.videoDynamicRange()
             )
         }
         if (showVideoTipsDialog) {
@@ -1335,3 +1471,54 @@ private fun toggleScreenOrientation(activity: Activity) {
         ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
     }
 }
+
+/** Copies the current video frame (PixelCopy on the SurfaceView) and saves it as a JPEG. */
+private fun captureVideoFrame(context: Context, view: PlayerView?, onResult: (Boolean) -> Unit) {
+    val surface = view?.videoSurfaceView as? android.view.SurfaceView
+    if (surface == null || surface.width <= 0 || surface.height <= 0) {
+        onResult(false)
+        return
+    }
+    val main = android.os.Handler(android.os.Looper.getMainLooper())
+    val bitmap = android.graphics.Bitmap.createBitmap(
+        surface.width, surface.height, android.graphics.Bitmap.Config.ARGB_8888
+    )
+    runCatching {
+        android.view.PixelCopy.request(surface, bitmap, { result ->
+            if (result == android.view.PixelCopy.SUCCESS) {
+                Thread {
+                    val ok = saveScreenshot(context, bitmap)
+                    main.post { onResult(ok) }
+                }.start()
+            } else {
+                onResult(false)
+            }
+        }, main)
+    }.onFailure { onResult(false) }
+}
+
+private fun saveScreenshot(context: Context, bitmap: android.graphics.Bitmap): Boolean = runCatching {
+    val name = "DKPlayer_${System.currentTimeMillis()}.jpg"
+    if (android.os.Build.VERSION.SDK_INT >= 29) {
+        val values = android.content.ContentValues().apply {
+            put(android.provider.MediaStore.Images.Media.DISPLAY_NAME, name)
+            put(android.provider.MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+            put(android.provider.MediaStore.Images.Media.RELATIVE_PATH, "Pictures/DK Player")
+        }
+        val uri = context.contentResolver.insert(
+            android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values
+        ) ?: return@runCatching false
+        context.contentResolver.openOutputStream(uri)?.use {
+            bitmap.compress(android.graphics.Bitmap.CompressFormat.JPEG, 95, it)
+        } ?: return@runCatching false
+        true
+    } else {
+        // No storage permission requested below Android 10: save in the app's own Pictures folder.
+        val dir = context.getExternalFilesDir(android.os.Environment.DIRECTORY_PICTURES)
+            ?: return@runCatching false
+        java.io.File(dir, name).outputStream().use {
+            bitmap.compress(android.graphics.Bitmap.CompressFormat.JPEG, 95, it)
+        }
+        true
+    }
+}.getOrDefault(false)
