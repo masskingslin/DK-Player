@@ -151,6 +151,14 @@ fun dkColorScheme(themeMode: AppThemeMode, seedColorArgb: Long): ColorScheme {
     }
 }
 
+/** Brand colours of the "Ultra" look: warm gold on deep violet-black. */
+object UltraColors {
+    val Gold = Color(0xFFFFC857)
+    val Amber = Color(0xFFFF9F43)
+    val OnGold = Color(0xFF2B1B00)
+    val Night = Color(0xFF14101F)
+}
+
 /** Preset accent colors offered in the theme picker. */
 val ThemeSeedPresets: List<Pair<String, Long>> = listOf(
     "Lavender" to 0xFFB39DDB,
@@ -158,5 +166,7 @@ val ThemeSeedPresets: List<Pair<String, Long>> = listOf(
     "Amber" to 0xFFFFB74D,
     "Rose" to 0xFFF06292,
     "Sky" to 0xFF4FC3F7,
-    "Lime" to 0xFFAED581
+    "Lime" to 0xFFAED581,
+    "Ultra Gold" to 0xFFFFC857,
+    "Ultra Violet" to 0xFF9575FF
 )
