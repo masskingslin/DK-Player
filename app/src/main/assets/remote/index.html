@@ -127,7 +127,7 @@ function renderNow(v) {
   c.appendChild(title); c.appendChild(seek); c.appendChild(pos);
   if (cfg.control) {
     c.appendChild(controls);
-    var vol = el('input'); vol.type = 'range'; vol.min = 0; vol.max = 100;
+    var vol = el('input'); vol.type = 'range'; vol.min = 0; vol.max = 200;
     vol.onchange = function () { api('/api/control', { action: 'volume', percent: +vol.value }); };
     var sp = el('select'); [0.5, 0.75, 1, 1.25, 1.5, 2].forEach(function (s) { var o = el('option', '', s + '×'); o.value = s; if (s === 1) o.selected = true; sp.appendChild(o); });
     sp.onchange = function () { api('/api/control', { action: 'speed', value: +sp.value }); };
